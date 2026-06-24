@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use ::http::{HeaderName, HeaderValue};
 use agent_core::strng;
 use itertools::Itertools;
 use openapiv3::OpenAPI;
@@ -4081,6 +4082,138 @@ async fn mcp_guardrails_request_headers_visible_to_policy_server() {
 			.iter()
 			.any(|h| h.key.eq_ignore_ascii_case("content-type")),
 		"expected incoming request headers forwarded to policy server; saw {headers:?}"
+	);
+}
+
+fn signed_test_jwt_with_email(email: &str) -> String {
+	// Test fixture from jsonwebtoken 10.3.0 tests/eddsa/private_ed25519_key.pk8.
+	const ED25519_PRIVATE_KEY: &[u8] = &[
+		0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+		0x6a, 0xc3, 0xfd, 0xee, 0xee, 0x29, 0x8a, 0x92, 0x63, 0x8b, 0x70, 0x0c, 0x4b, 0x11, 0x7c, 0xc3,
+		0x2e, 0x2d, 0x2a, 0xce, 0x0d, 0xfd, 0x78, 0x76, 0x94, 0xe2, 0x4c, 0xae, 0x8a, 0xd5, 0x82, 0x34,
+	];
+
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let claims = serde_json::json!({
+		"iss": "https://issuer.example.com",
+		"aud": "mcp",
+		"sub": "employee",
+		"email": email,
+		"exp": now + 600,
+	});
+	let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+	header.kid = Some("ed25519-kid".to_string());
+	jsonwebtoken::encode(
+		&header,
+		&claims,
+		&jsonwebtoken::EncodingKey::from_ed_der(ED25519_PRIVATE_KEY),
+	)
+	.unwrap()
+}
+
+#[tokio::test]
+async fn mcp_authenticated_route_transformation_sets_sanitized_identity_header() {
+	use std::collections::HashMap;
+
+	use rmcp::ServiceExt;
+	use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
+	use rmcp::transport::StreamableHttpClientTransport;
+	use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+	let (mock, captured) = mock_streamable_http_server_with_capture(true).await;
+	let mut t = setup_proxy_test("{}")
+		.unwrap()
+		.with_mcp_backend(mock.addr, true, false)
+		.with_bind(simple_bind())
+		.with_route(basic_route(mock.addr));
+
+	t.attach_route_policy(serde_json::json!({
+		"mcpAuthentication": {
+			"mode": "strict",
+			"issuer": "https://issuer.example.com",
+			"audiences": ["mcp"],
+			"jwks": serde_json::json!({
+				"keys": [{
+					"use": "sig",
+					"kty": "OKP",
+					"kid": "ed25519-kid",
+					"crv": "Ed25519",
+					"x": "2-Jj2UvNCvQiUPNYRgSi0cJSPiJI6Rs6D0UTeEpQVj8"
+				}]
+			}).to_string(),
+			"resourceMetadata": {
+				"resource": "http://localhost/mcp",
+				"scopesSupported": [],
+				"bearerMethodsSupported": ["header"]
+			}
+		},
+		"transformations": {
+			"request": {
+				"remove": [
+					"x-intermode-user-email",
+					"x-auth-request-email",
+					"x-forwarded-email"
+				],
+				"set": {
+					"x-intermode-user-email": "jwt.email"
+				}
+			}
+		}
+	}))
+	.await;
+
+	let io = t.serve_real_listener(BIND_KEY).await;
+	let mut custom_headers = HashMap::new();
+	custom_headers.insert(
+		HeaderName::from_static("x-intermode-user-email"),
+		HeaderValue::from_static("attacker@example.com"),
+	);
+	let token = signed_test_jwt_with_email("employee@example.com");
+	let transport = StreamableHttpClientTransport::<reqwest::Client>::from_config(
+		StreamableHttpClientTransportConfig::with_uri(format!("http://{io}/mcp"))
+			.auth_header(token)
+			.custom_headers(custom_headers),
+	);
+	let client_info = ClientInfo::new(
+		ClientCapabilities::default(),
+		Implementation::new("test client".to_string(), "0.0.1".to_string()),
+	);
+	let client = Box::pin(client_info.serve(transport)).await.unwrap();
+
+	client
+		.call_tool(
+			rmcp::model::CallToolRequestParams::new("echo").with_arguments(
+				serde_json::json!({"hi": "world"})
+					.as_object()
+					.cloned()
+					.unwrap(),
+			),
+		)
+		.await
+		.expect("tool call should succeed");
+
+	let headers = captured.lock().unwrap().clone();
+	let saw_gateway_email = headers.iter().any(|h| {
+		h.get("x-intermode-user-email").map(|v| v.as_bytes()) == Some(b"employee@example.com")
+	});
+	assert!(
+		saw_gateway_email,
+		"expected verified x-intermode-user-email header on upstream request; saw {headers:?}"
+	);
+	assert!(
+		headers.iter().all(|h| {
+			h.get("x-intermode-user-email").map(|v| v.as_bytes()) != Some(b"attacker@example.com")
+		}),
+		"spoofed inbound x-intermode-user-email reached upstream; saw {headers:?}"
+	);
+	assert!(
+		headers
+			.iter()
+			.all(|h| !h.contains_key(::http::header::AUTHORIZATION)),
+		"authorization header should not be forwarded to MCP upstream; saw {headers:?}"
 	);
 }
 
